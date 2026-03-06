@@ -1,7 +1,7 @@
 import { moment, request } from 'obsidian';
 import { Duration, parse, toSeconds } from 'iso8601-duration';
 import { handleError } from 'src/helpers/error';
-import { getJavascriptDeclarationByName } from 'src/helpers/domUtils';
+import { getJavascriptDeclarationByName, parseJSON } from 'src/helpers/domUtils';
 import { desktopBrowserUserAgent } from 'src/helpers/networkUtils';
 import { Note } from './Note';
 import { Parser } from './Parser';
@@ -152,8 +152,12 @@ class YoutubeParser extends Parser {
 
             const videoHTML = new DOMParser().parseFromString(response, 'text/html');
 
-            const declaration = getJavascriptDeclarationByName('ytInitialData', videoHTML.querySelectorAll('script'));
-            const jsonData = typeof declaration !== 'undefined' ? JSON.parse(declaration.value) : {};
+            const scripts = videoHTML.querySelectorAll('script');
+            const declarationPlayer = getJavascriptDeclarationByName('ytInitialPlayerResponse', scripts);
+            const jsonDataPlayer = typeof declarationPlayer !== 'undefined' ? parseJSON(declarationPlayer.value) : {};
+
+            const dataDeclaration = getJavascriptDeclarationByName('ytInitialData', scripts);
+            const jsonData = typeof dataDeclaration !== 'undefined' ? parseJSON(dataDeclaration.value) : {};
 
             const videoSchemaElement = videoHTML.querySelector('[itemtype*="http://schema.org/VideoObject"]');
 
@@ -161,46 +165,99 @@ class YoutubeParser extends Parser {
                 throw new Error('Unable to find Schema.org element in HTML.');
             }
 
-            const videoId = videoSchemaElement?.querySelector('[itemprop="identifier"]')?.getAttribute('content') ?? '';
-            const personSchemaElement = videoSchemaElement.querySelector('[itemtype="http://schema.org/Person"]');
+            const videoId =
+                jsonDataPlayer?.videoDetails?.videoId ??
+                videoSchemaElement?.querySelector('[itemprop="identifier"]')?.getAttribute('content') ??
+                '';
 
+            const videoTitle =
+                jsonDataPlayer?.videoDetails?.title ??
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.title?.simpleText ??
+                videoSchemaElement?.querySelector('[itemprop="name"]')?.getAttribute('content') ??
+                '';
             const description =
+                jsonDataPlayer?.videoDetails?.shortDescription ?? // Links are not truncated nor modified into their text representation
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.description?.simpleText ??
                 jsonData?.contents?.twoColumnWatchNextResults?.results?.results?.contents?.[1]
                     ?.videoSecondaryInfoRenderer?.attributedDescription?.content ??
-                videoSchemaElement?.querySelector('[itemprop="description"]')?.getAttribute('content') ??
+                videoSchemaElement?.querySelector('[itemprop="description"]')?.getAttribute('content') ?? // Heavily truncated
                 '';
             const chapters = this.getVideoChapters(description);
             const publishedAt =
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.publishDate ??
+                videoSchemaElement?.querySelector('[itemprop="datePublished"]')?.getAttribute('content') ??
                 jsonData?.engagementPanels?.[5]?.engagementPanelSectionListRenderer?.content
                     ?.structuredDescriptionContentRenderer?.items?.[0]?.videoDescriptionHeaderRenderer?.publishDate
-                    ?.simpleText ?? '';
+                    ?.simpleText ??
+                '';
             const videoViewsCount =
+                jsonDataPlayer?.videoDetails?.viewCount ??
                 jsonData?.contents?.twoColumnWatchNextResults?.results?.results?.contents?.[0]?.videoPrimaryInfoRenderer
-                    ?.viewCount?.videoViewCountRenderer?.originalViewCount ?? 0;
+                    ?.viewCount?.videoViewCountRenderer?.viewCount?.simpleText?.replaceAll(/\D/g, '') ??
+                // Less trivial to get view count from DOM
+                0;
+            const videoDuration =
+                jsonDataPlayer?.videoDetails?.lengthSeconds ??
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.lengthSeconds ??
+                videoSchemaElement?.querySelector('[itemprop="duration"]')?.getAttribute('content');
+            const duration = videoDuration ? parse(moment.duration(videoDuration, 'seconds').toISOString()) : null; // Convert to ISO 8601 and parse
             const channelId =
+                jsonDataPlayer?.videoDetails?.channelId ??
                 jsonData?.contents?.twoColumnWatchNextResults?.results?.results?.contents?.[1]
                     ?.videoSecondaryInfoRenderer?.subscribeButton?.subscribeButtonRenderer?.channelId ??
                 videoSchemaElement?.querySelector('[itemprop="channelId"]')?.getAttribute('content') ??
+                '';
+
+            const personSchemaElement = videoSchemaElement.querySelector('[itemtype="http://schema.org/Person"]');
+            const channelUrl =
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.ownerProfileUrl ??
+                personSchemaElement?.querySelector('[itemprop="url"]')?.getAttribute('href') ??
+                '';
+            const channelName =
+                jsonDataPlayer?.videoDetails?.author ??
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.ownerChannelName ??
+                personSchemaElement?.querySelector('[itemprop="name"]')?.getAttribute('content') ??
+                '';
+
+            const tags =
+                jsonDataPlayer?.videoDetails?.keywords ??
+                videoSchemaElement?.querySelector('[itemprop="keywords"]')?.getAttribute('content')?.split(',') ??
+                [];
+
+            const thumbnails: [] =
+                jsonDataPlayer?.videoDetails?.thumbnail?.thumbnails ??
+                jsonDataPlayer?.microformat?.playerMicroformatRenderer?.thumbnail?.thumbnails ??
+                [];
+
+            // Get the largest thumbnail available
+            const videoThumbnail = thumbnails
+                    .map((t: any) => ({
+                        url: t.url,
+                        size: t.width * t.height,
+                    }))
+                    .sort((a, b) => b.size - a.size)
+                    .first()?.url ??
+                videoSchemaElement?.querySelector('[itemprop="thumbnailUrl"]')?.getAttribute('href') ??
+                videoHTML.querySelector('meta[property="og:image"]')?.getAttribute('content') ??
                 '';
 
             return {
                 date: this.getFormattedDateForContent(createdAt),
                 videoId: videoId,
                 videoURL: url,
-                videoTitle: videoSchemaElement?.querySelector('[itemprop="name"]')?.getAttribute('content') ?? '',
+                videoTitle: videoTitle,
                 videoDescription: description,
-                videoThumbnail: videoHTML.querySelector('meta[property="og:image"]')?.getAttribute('content') ?? '',
+                videoThumbnail: videoThumbnail,
                 videoPlayer: this.getEmbedPlayer(videoId),
-                videoDuration: 0,
-                videoDurationFormatted: '',
-                videoPublishDate:
-                    publishedAt !== '' ? moment(publishedAt).format(this.plugin.settings.dateContentFmt) : '',
+                videoDuration: duration ? toSeconds(duration) : 0, // Keep same logic as API parsing for consistency (using moment would be nice as well)
+                videoDurationFormatted: duration ? this.formatDuration(duration) : '',
+                videoPublishDate: publishedAt ? moment(publishedAt).format(this.plugin.settings.dateContentFmt) : '',
                 videoViewsCount: videoViewsCount,
-                videoTags: '',
+                videoTags: tags.join(' '),
                 videoChapters: this.formatVideoChapters(videoId, chapters),
                 channelId: channelId,
-                channelURL: personSchemaElement?.querySelector('[itemprop="url"]')?.getAttribute('href') ?? '',
-                channelName: personSchemaElement?.querySelector('[itemprop="name"]')?.getAttribute('content') ?? '',
+                channelURL: channelUrl,
+                channelName: channelName,
                 extra: null,
             };
         } catch (error) {
