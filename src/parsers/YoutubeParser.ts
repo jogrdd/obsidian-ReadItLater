@@ -253,7 +253,7 @@ class YoutubeParser extends Parser {
                 videoDurationFormatted: duration ? this.formatDuration(duration) : '',
                 videoPublishDate: publishedAt ? moment(publishedAt).format(this.plugin.settings.dateContentFmt) : '',
                 videoViewsCount: videoViewsCount,
-                videoTags: tags.join(' '),
+                videoTags: tags.map((tag: string) => tag.replace(/[\s:\-_.]/g, '').replace(/^/, '#')).join(' '),
                 videoChapters: this.formatVideoChapters(videoId, chapters),
                 channelId: channelId,
                 channelURL: channelUrl,
